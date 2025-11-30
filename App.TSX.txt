@@ -1,0 +1,370 @@
+import React, { useState, useCallback, useEffect } from 'react';
+import { generateVideo, editImage } from './services/geminiService';
+import { ApiKeySelector } from './components/ApiKeySelector';
+import { PromptForm } from './components/PromptForm';
+import { LoadingIndicator } from './components/LoadingIndicator';
+import { VideoPlayer } from './components/VideoPlayer';
+import { ImageEditor } from './components/ImageEditor';
+import { Timeline } from './components/Timeline';
+import { ProjectManager } from './components/ProjectManager';
+import { AudioGenerator } from './components/AudioGenerator';
+import { GuidedTour } from './components/GuidedTour';
+import { HelpModal } from './components/HelpModal';
+import type { AspectRatio, VideoQuality, TimelineClip } from './types';
+
+interface ExtensionContext {
+    videoMetadata: any;
+    aspectRatio: AspectRatio;
+}
+
+const App: React.FC = () => {
+    const [apiKeySelected, setApiKeySelected] = useState<boolean>(false);
+    const [isLoading, setIsLoading] = useState<boolean>(true);
+    const [videoUrl, setVideoUrl] = useState<string | null>(null);
+    const [selectedClip, setSelectedClip] = useState<TimelineClip | null>(null);
+    const [error, setError] = useState<{title: string, message: string} | null>(null);
+    
+    // State for Extension
+    const [lastGeneratedVideo, setLastGeneratedVideo] = useState<ExtensionContext | null>(null);
+    const [extensionContext, setExtensionContext] = useState<ExtensionContext | null>(null);
+
+    // State for Editing
+    const [isEditing, setIsEditing] = useState(false);
+    const [editingImage, setEditingImage] = useState<string | null>(null);
+    const [pendingImageInput, setPendingImageInput] = useState<{data: string, mimeType: string} | null>(null);
+
+    // State for Timeline
+    const [timeline, setTimeline] = useState<TimelineClip[]>([]);
+    const [isPlaylistMode, setIsPlaylistMode] = useState(false);
+
+    // State for Modals & Tour
+    const [isProjectManagerOpen, setIsProjectManagerOpen] = useState(false);
+    const [isAudioGeneratorOpen, setIsAudioGeneratorOpen] = useState(false);
+    const [isHelpOpen, setIsHelpOpen] = useState(false);
+    const [showTour, setShowTour] = useState(false);
+
+     useEffect(() => {
+        const hasSeenTour = localStorage.getItem('hasSeenTour');
+        if (!hasSeenTour) {
+            setShowTour(true);
+        }
+    }, []);
+
+    const handleTourComplete = () => {
+        localStorage.setItem('hasSeenTour', 'true');
+        setShowTour(false);
+    };
+
+    const checkApiKey = useCallback(async () => {
+        setIsLoading(true);
+        try {
+            if (window.aistudio && await window.aistudio.hasSelectedApiKey()) {
+                setApiKeySelected(true);
+            } else {
+                setApiKeySelected(false);
+            }
+        } catch (e) {
+            console.error("Error checking API key:", e);
+            setApiKeySelected(false);
+        } finally {
+            setIsLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        checkApiKey();
+    }, [checkApiKey]);
+
+    const handleGenerateVideo = async (
+        prompt: string, 
+        aspectRatio: AspectRatio, 
+        quality: VideoQuality, 
+        negativePrompt: string, 
+        duration: number,
+        imageInput?: { data: string, mimeType: string }
+    ) => {
+        if (!prompt.trim()) {
+            setError({ title: "Validation Error", message: "Prompt cannot be empty."});
+            return;
+        }
+
+        setIsLoading(true);
+        setVideoUrl(null);
+        setSelectedClip(null);
+        setError(null);
+        setIsPlaylistMode(false);
+        
+        const videoInput = extensionContext?.videoMetadata;
+        // Use the explicit imageInput from the form first, otherwise fallback to a pending one from the editor
+        const finalImageInput = imageInput || pendingImageInput;
+
+        try {
+            const result = await generateVideo(
+                prompt, 
+                aspectRatio, 
+                quality, 
+                negativePrompt, 
+                duration,
+                finalImageInput,
+                videoInput
+            );
+            
+            setVideoUrl(result.url);
+            
+            const newLastGenerated = {
+                videoMetadata: result.videoMetadata,
+                aspectRatio: aspectRatio,
+            };
+
+            setLastGeneratedVideo(newLastGenerated);
+            
+            const newClip: TimelineClip = {
+                id: `clip_${Date.now()}`,
+                url: result.url,
+                prompt: prompt,
+                videoMetadata: result.videoMetadata,
+                aspectRatio: aspectRatio
+            };
+            setTimeline(prev => [...prev, newClip]);
+            setSelectedClip(newClip);
+
+            setExtensionContext(null);
+            setPendingImageInput(null);
+
+        } catch (err: any) {
+            console.error(err);
+            const errorMessage = err.message || "An unexpected error occurred.";
+            const errorTitle = "Generation Failed";
+            
+            if (errorMessage.includes("Authentication Error")) {
+                setError({title: "API Key Error", message: "Please select a valid API key and try again."});
+                setApiKeySelected(false);
+            } else {
+                setError({title: errorTitle, message: errorMessage});
+            }
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const handleKeySelected = () => {
+        setApiKeySelected(true);
+        setIsLoading(false);
+    };
+
+    const handleSelectClip = (clip: TimelineClip) => {
+        setSelectedClip(clip);
+        setVideoUrl(clip.url);
+        setIsPlaylistMode(false);
+
+        // Set potential extension context from timeline
+        const canExtend = clip.videoMetadata && clip.aspectRatio;
+        if (canExtend) {
+             setLastGeneratedVideo({
+                videoMetadata: clip.videoMetadata,
+                aspectRatio: clip.aspectRatio!,
+            });
+        } else {
+             setLastGeneratedVideo(null);
+        }
+    };
+
+    const handlePlayAll = () => {
+        if (timeline.length > 0) {
+            setIsPlaylistMode(true);
+            setSelectedClip(null);
+            setVideoUrl(null);
+        }
+    };
+
+    const handleRemoveClip = (id: string) => {
+        setTimeline(prev => prev.filter(c => c.id !== id));
+        if (selectedClip?.id === id) {
+            setSelectedClip(null);
+            setVideoUrl(null);
+        }
+    };
+
+    const handleReorderClips = (newClips: TimelineClip[]) => {
+        setTimeline(newClips);
+    };
+    
+    const handleImportClip = (file: File) => {
+        const url = URL.createObjectURL(file);
+        const newClip: TimelineClip = {
+            id: `imported_${Date.now()}`,
+            url: url,
+            prompt: file.name,
+            videoMetadata: null, // Imported clips cannot be extended
+        };
+        setTimeline(prev => [...prev, newClip]);
+        setSelectedClip(newClip);
+        setVideoUrl(url);
+    };
+
+    // --- Editor Handlers ---
+    const handleCaptureFrame = (imageDataUrl: string) => {
+        setEditingImage(imageDataUrl);
+        setIsEditing(true);
+    };
+
+    const handleImageEdited = (newImageDataUrl: string) => {
+        setEditingImage(newImageDataUrl); // Update editor view with new image
+    };
+    
+    const handleUseEditedImageForVideo = (imageDataBase64: string) => {
+        setPendingImageInput({ data: imageDataBase64, mimeType: 'image/png' });
+        setIsEditing(false);
+        setEditingImage(null);
+        // User is now back on the main screen, ready to generate with the new image
+    };
+
+    const handleCancelExtend = () => {
+        setExtensionContext(null);
+    };
+    
+    const handleLoadProject = (loadedTimeline: TimelineClip[]) => {
+        setTimeline(loadedTimeline);
+        if (loadedTimeline.length > 0) {
+            handleSelectClip(loadedTimeline[0]);
+        } else {
+            setSelectedClip(null);
+            setVideoUrl(null);
+        }
+    };
+
+    const handleAddAudio = (audioUrl: string) => {
+        if (selectedClip) {
+            const updatedTimeline = timeline.map(clip => 
+                clip.id === selectedClip.id ? { ...clip, audioUrl } : clip
+            );
+            setTimeline(updatedTimeline);
+            setSelectedClip(prev => prev ? { ...prev, audioUrl } : null);
+        }
+        setIsAudioGeneratorOpen(false);
+    };
+
+    const canExtendCurrentVideo = (isPlaylistMode && timeline.length > 0) 
+        ? false 
+        : !!lastGeneratedVideo?.videoMetadata && (videoUrl === selectedClip?.url || !selectedClip);
+
+    const mainContent = () => {
+        if (isLoading && !videoUrl && !isEditing) return <LoadingIndicator />;
+        if (!apiKeySelected) return <ApiKeySelector onKeySelected={handleKeySelected} />;
+        if (isEditing && editingImage) {
+            return (
+                <ImageEditor 
+                    initialImage={editingImage} 
+                    onImageUpdated={handleImageEdited}
+                    onUseForVideo={handleUseEditedImageForVideo}
+                    onCancel={() => { setIsEditing(false); setEditingImage(null); }}
+                />
+            );
+        }
+
+        return (
+            <div className="w-full max-w-7xl mx-auto flex flex-col lg:flex-row gap-8">
+                <div className="lg:w-1/3 space-y-8">
+                    <PromptForm 
+                        onSubmit={handleGenerateVideo} 
+                        isLoading={isLoading} 
+                        extensionContext={extensionContext}
+                        onCancelExtend={handleCancelExtend}
+                        initialImage={pendingImageInput ? `data:${pendingImageInput.mimeType};base64,${pendingImageInput.data}` : undefined}
+                    />
+                </div>
+                <div className="lg:w-2/3 space-y-8">
+                    {error && (
+                        <div className="bg-red-900/40 border border-red-500/50 p-4 rounded-lg">
+                            <div className="flex items-start space-x-3">
+                                <svg className="w-6 h-6 text-red-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                <div>
+                                    <h3 className="font-bold text-red-300">{error.title}</h3>
+                                    <p className="text-sm text-red-200/80">{error.message}</p>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                    {(videoUrl || isPlaylistMode) ? (
+                        <VideoPlayer
+                            videoUrl={videoUrl}
+                            audioUrl={selectedClip?.audioUrl}
+                            playlist={isPlaylistMode ? timeline.map(c => ({ video: c.url, audio: c.audioUrl })) : undefined}
+                            onExtend={() => setExtensionContext(lastGeneratedVideo)}
+                            canExtend={canExtendCurrentVideo}
+                            onCaptureFrame={handleCaptureFrame}
+                            onAddAudio={() => setIsAudioGeneratorOpen(true)}
+                        />
+                    ) : (
+                        <div className="aspect-video bg-gray-800/50 border-2 border-dashed border-gray-700 rounded-lg flex items-center justify-center">
+                            <p className="text-gray-500">Your generated video will appear here.</p>
+                        </div>
+                    )}
+                </div>
+            </div>
+        );
+    };
+
+    return (
+        <div className="min-h-screen flex flex-col font-sans">
+            {showTour && <GuidedTour onComplete={handleTourComplete} />}
+            {isProjectManagerOpen && <ProjectManager isOpen={isProjectManagerOpen} onClose={() => setIsProjectManagerOpen(false)} currentTimeline={timeline} onLoadProject={handleLoadProject} />}
+            {isAudioGeneratorOpen && selectedClip && <AudioGenerator isOpen={isAudioGeneratorOpen} onClose={() => setIsAudioGeneratorOpen(false)} onAudioGenerated={handleAddAudio} />}
+            {isHelpOpen && <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} />}
+            
+            <header className="p-4 flex justify-between items-center bg-gray-900/80 backdrop-blur-sm sticky top-0 z-40 border-b border-gray-800">
+                <div className="flex items-center space-x-3">
+                     <svg width="40" height="40" viewBox="0 0 100 100" className="flex-shrink-0">
+                        <defs>
+                            <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+                                <stop stopColor="#a78bfa" />
+                                <stop offset="1" stopColor="#ec4899" />
+                            </linearGradient>
+                        </defs>
+                        <rect fill="url(#g)" width="100" height="100" rx="20"/>
+                        <path fill="#111827" d="M45 30 L55 40 L55 60 L45 70 Z" />
+                        <path fill="white" d="M40 25 L60 25 L60 35 L40 35 Z M40 65 L60 65 L60 75 L40 75 Z"/>
+                    </svg>
+                    <h1 className="text-2xl font-bold tracking-tighter bg-clip-text text-transparent bg-gradient-to-r from-gray-200 to-gray-400">
+                        PiXeLFLoW Video
+                    </h1>
+                     <span className="text-xs font-mono text-pink-400 bg-pink-900/30 px-2 py-1 rounded-full border border-pink-700/50">
+                        BETA
+                    </span>
+                </div>
+                 <div className="flex items-center space-x-2">
+                    <button onClick={() => setIsProjectManagerOpen(true)} className="text-sm font-medium text-gray-300 hover:text-white bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-lg transition-colors">
+                        Projects
+                    </button>
+                     <button onClick={() => setIsHelpOpen(true)} className="p-2 rounded-lg text-gray-400 hover:text-white hover:bg-gray-700 transition-colors" title="Help">
+                        <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.546-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                    </button>
+                </div>
+            </header>
+
+            <main className="flex-grow flex flex-col items-center justify-start p-4 sm:p-6 md:p-8">
+                {mainContent()}
+                <Timeline 
+                    clips={timeline} 
+                    onPlayAll={handlePlayAll}
+                    onSelectClip={handleSelectClip}
+                    onRemoveClip={handleRemoveClip}
+                    onReorderClips={handleReorderClips}
+                    onImportClip={handleImportClip}
+                    selectedClipId={selectedClip?.id}
+                />
+            </main>
+
+            <footer className="p-4 text-center text-xs text-gray-600 border-t border-gray-800">
+                 <p>&copy; {new Date().getFullYear()} PiXeLFLoW Video. All Rights Reserved.</p>
+                 <p className="mt-1">
+                     <a href="#" className="hover:text-gray-400 transition-colors">Terms of Service</a>
+                     <span className="mx-2">|</span>
+                     <a href="#" className="hover:text-gray-400 transition-colors">Privacy Policy</a>
+                 </p>
+            </footer>
+        </div>
+    );
+};
+
+export default App;
